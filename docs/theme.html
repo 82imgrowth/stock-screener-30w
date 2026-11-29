@@ -36,6 +36,46 @@
     border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text);
   }
 
+  /* 종목 검색 결과는 테마 순위 위에 끼워 넣는다. 결과가 없으면 자리도 안 쓴다. */
+  #search-results { display: none; margin-bottom: 14px; }
+  #search-results.open { display: block; }
+  #search-results .sr-box {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 6px; max-height: 320px; overflow-y: auto;
+  }
+  #search-results button {
+    display: flex; align-items: baseline; gap: 8px; width: 100%; text-align: left;
+    font-size: 0.85rem; font-family: inherit; color: var(--text); cursor: pointer;
+    background: none; border: 0; border-radius: 6px; padding: 7px 10px;
+  }
+  #search-results button:hover { background: var(--hover); }
+  #search-results .sr-name { font-weight: 600; white-space: nowrap; }
+  #search-results .sr-code { color: var(--muted); font-size: 0.75rem; }
+  #search-results .sr-themes {
+    display: flex; gap: 4px; flex-wrap: wrap; min-width: 0;
+  }
+  #search-results .sr-themes span {
+    font-size: 0.75rem; color: var(--muted);
+    border: 1px solid var(--border); border-radius: 5px; padding: 1px 6px;
+    /* '피지컬 AI/휴머노이드 로봇' 같은 긴 이름이 칩 안에서 세로로 쪼개지는 걸 막는다 */
+    white-space: nowrap; max-width: 160px; overflow: hidden; text-overflow: ellipsis;
+  }
+  @media (max-width: 560px) {
+    /* 폰에서는 이름·이격률과 칩이 한 줄에 못 들어간다. 칩만 아랫줄로 내린다. */
+    #search-results button { flex-wrap: wrap; }
+    #search-results .sr-state { order: 1; }
+    #search-results .sr-gap { order: 2; }
+    #search-results .sr-themes,
+    #search-results .sr-none { order: 3; flex-basis: 100%; }
+  }
+  #search-results .sr-none { font-size: 0.75rem; color: var(--muted); }
+  #search-results .sr-state { margin-left: auto; font-size: 0.75rem; white-space: nowrap; }
+  #search-results .sr-gap { font-size: 0.78rem; min-width: 52px; text-align: right; }
+  #search-results .up { color: var(--up); }
+  #search-results .down { color: var(--down); }
+  #search-results .sr-head,
+  #search-results .sr-note { padding: 8px 10px; color: var(--muted); font-size: 0.82rem; }
+
   .crumb { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; min-height: 34px; flex-wrap: wrap; }
   .crumb button {
     padding: 6px 12px; font-size: 0.85rem; cursor: pointer; color: var(--muted);
@@ -208,8 +248,9 @@
   <h1>테마별 30주선 위 비중</h1>
   <div class="meta" id="meta">데이터 로딩 중...</div>
   <div class="controls" id="controls">
-    <input type="search" id="search" placeholder="테마명 검색">
+    <input type="search" id="search" placeholder="테마명 또는 종목명 검색" autocomplete="off">
   </div>
+  <div id="search-results"></div>
   <div class="crumb" id="crumb"></div>
   <div id="theme-panel">
     <div class="tl-row tl-head" id="theme-head">
@@ -415,6 +456,8 @@ function showList(push = false) {
   if (push) history.pushState({ sector: null }, "", location.pathname);
   document.getElementById("theme-panel").style.display = "";
   document.getElementById("controls").style.display = "";
+  // 테마 안으로 들어갈 때 숨긴 인라인 값을 걷어내 .open 클래스가 다시 먹게 한다
+  document.getElementById("search-results").style.display = "";
   document.getElementById("heatmap").style.display = "none";
   document.querySelector(".legend").style.display = "none";
   document.getElementById("below-box").style.display = "none";
@@ -425,7 +468,9 @@ function showList(push = false) {
     count: (a, b) => a.count - b.count,
     new: (a, b) => a.newCount - b.newCount || a.ratio - b.ratio,
   }[sortBy];
-  const q = document.getElementById("search").value.trim().toLowerCase();
+  const rawQ = document.getElementById("search").value;
+  runStockSearch(rawQ);        // 같은 검색어로 종목 패널도 함께 갱신한다
+  const q = rawQ.trim().toLowerCase();
   const all = themeStats();
   // 검색은 정렬·순위와 무관하게 이름만 걸러낸다(순번은 걸러진 목록 기준으로 다시 매긴다)
   const rows = (q ? all.filter(r => r.label.toLowerCase().includes(q)) : all)
@@ -461,6 +506,7 @@ function showSector(name, push = false) {
   currentSector = name;
   if (push) history.pushState({ sector: name }, "", `?theme=${encodeURIComponent(name)}`);
   document.getElementById("controls").style.display = "none";
+  document.getElementById("search-results").style.display = "none";
   const theme = themes.find(t => t.name === name);
   const list = (theme ? theme.codes.map(c => byCode[c]).filter(Boolean) : []);
   const items = list.map(s => ({
@@ -504,6 +550,69 @@ function renderBelow(theme) {
     `<i>${r.gap_pct.toFixed(1)}%</i></button>`).join("");
   box.style.display = "";
 }
+
+// ── 종목 검색 ────────────────────────────────────────────────────────────
+// 검색창 하나로 테마명과 종목명을 같이 찾는다. 테마명은 아래 순위 목록을
+// 걸러내고(showList), 종목명은 이 패널에 따로 뜬다. 칸을 둘로 나누면 어느 쪽에
+// 쳐야 하는지 매번 고민하게 된다.
+// 섹터와 달리 한 종목이 여러 테마에 중복 소속되므로 테마를 전부 보여준다.
+const SEARCH_MAX = 40;
+const SR_THEME_MAX = 3;   // 평균 2.8개 소속이라 3개까지 보이고 나머지는 +N
+let searchIdx = [];
+
+function buildSearchIndex() {
+  // 종목코드 → 소속 테마 이름들 (30주선 위/아래 양쪽 구성원 모두)
+  const themesOf = {};
+  for (const t of themes) {
+    for (const c of t.codes) (themesOf[c] || (themesOf[c] = [])).push(t.name);
+    for (const c of t.below || []) (themesOf[c] || (themesOf[c] = [])).push(t.name);
+  }
+  searchIdx = stocks.map(s => ({
+    code: s.code, name: s.name, gap: s.gap_pct, above: true, themes: themesOf[s.code] || [],
+  }));
+  for (const code of Object.keys(belowMeta)) {
+    const m = belowMeta[code];
+    searchIdx.push({ code, name: m[0], gap: m[2], above: false, themes: themesOf[code] || [] });
+  }
+}
+
+function runStockSearch(raw) {
+  const box = document.getElementById("search-results");
+  const q = raw.trim().toLowerCase();
+  if (!q) { box.classList.remove("open"); box.textContent = ""; return; }
+  const hit = searchIdx.filter(x => x.name.toLowerCase().includes(q) || x.code.includes(q));
+  if (!hit.length) { box.classList.remove("open"); box.textContent = ""; return; }
+  // 검색어로 시작하는 이름 → 30주선 위 → 이격률 높은 순
+  hit.sort((a, b) =>
+    (b.name.toLowerCase().startsWith(q) - a.name.toLowerCase().startsWith(q)) ||
+    (b.above - a.above) || (b.gap - a.gap));
+  const rows = hit.slice(0, SEARCH_MAX).map(x => {
+    const shown = x.themes.slice(0, SR_THEME_MAX).map(n => `<span>${esc(n)}</span>`).join("");
+    const more = x.themes.length > SR_THEME_MAX
+      ? `<span>+${x.themes.length - SR_THEME_MAX}</span>` : "";
+    const themeCell = x.themes.length
+      ? `<span class="sr-themes">${shown}${more}</span>`
+      : '<span class="sr-none">소속 테마 없음</span>';
+    return `<button type="button" data-code="${x.code}" data-above="${x.above ? 1 : 0}">`
+      + `<span class="sr-name">${esc(x.name)}</span>`
+      + `<span class="sr-code">${x.code}</span>${themeCell}`
+      + `<span class="sr-state ${x.above ? "up" : "down"}">30주선 ${x.above ? "위" : "아래"}</span>`
+      + `<span class="sr-gap ${x.gap >= 0 ? "up" : "down"}">`
+      + `${x.gap >= 0 ? "+" : ""}${x.gap.toFixed(1)}%</span></button>`;
+  }).join("");
+  const more = hit.length > SEARCH_MAX
+    ? `<div class="sr-note">외 ${hit.length - SEARCH_MAX}종목 — 검색어를 더 입력하세요</div>` : "";
+  box.innerHTML = `<div class="sr-box"><div class="sr-head">종목 ${hit.length}개</div>`
+    + `${rows}${more}</div>`;
+  box.classList.add("open");
+}
+
+document.getElementById("search-results").addEventListener("click", e => {
+  const b = e.target.closest("button[data-code]");
+  if (!b) return;
+  const code = b.dataset.code;
+  openChart(b.dataset.above === "1" ? byCode[code] : belowStock(code));
+});
 
 // 미달 종목도 차트·리포트를 만들어 두었으므로 통과 종목과 같은 모달을 연다.
 // 모달이 쓰는 필드(name/code/sector/gap_pct)만 themes.json의 meta로 채운다.
@@ -847,6 +956,7 @@ Promise.all([
     stocks.forEach(s => { byCode[s.code] = s; });
     themes = (th && th.themes) || [];
     belowMeta = (bl && bl.stocks) || {};
+    buildSearchIndex();
     const covered = new Set(themes.flatMap(t => t.codes));
     document.getElementById("meta").textContent =
       `기준: ${d.updated} · 30주선 위 ${fmt(covered.size)}종목이 ${themes.length}개 테마에 분포`;
