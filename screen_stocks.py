@@ -29,6 +29,7 @@ CORP_ACTION_THRESHOLD = 0.31
 # ETF는 개별 기업이 아니라 펀드라 시총(순자산)의 의미가 다르고, 섹터·테마 화면에는
 # 애초에 안 나온다. 600억을 적용하면 섹터·테마 ETF가 87개 중 51개나 사라져 제외한다.
 MIN_MARCAP = 600 * 10**8      # 600억
+LISTING_MIN_PRICED = 0.9      # 종목목록에서 가격·시총이 있어야 하는 최소 비율 (valid_listing)
 # 30주선 추세 분석에 부적합하거나 사용자가 제외 요청한 ETF 유형:
 #   - 인버스: 30주선 위 = 기초지수 하락 추세라 신호 해석이 반대
 #   - 채권/머니마켓/금리형: 가격이 사실상 단조 우상향이라 상시 30주선 위
@@ -306,23 +307,44 @@ def resolve_sector(code: str, name: str, market: str, sector_map: dict) -> str:
     return "기타"
 
 
-def naver_listing(market: str) -> pd.DataFrame:
-    """네이버 시가총액 API → FDR StockListing과 같은 스키마.
-
-    ETF/ETN은 stockEndType으로 걸러낸다(ETF는 별도 경로로 따로 받는다).
-    시총은 marketValueRaw가 이미 원 단위라 환산이 필요 없다.
-    """
-    rows, page = [], 1
+def _naver_pages(market: str) -> tuple:
+    rows, page, total = [], 1, 0
     while True:
         r = requests.get(NAVER_LISTING_URL.format(market, page), headers=UA, timeout=20)
         r.raise_for_status()
         d = r.json()
+        total = d["totalCount"]
         if not d["stocks"]:
             break
         rows += d["stocks"]
-        if len(rows) >= d["totalCount"] or page > 60:
+        if len(rows) >= total or page > 60:
             break
         page += 1
+    return rows, total
+
+
+def naver_listing(market: str) -> pd.DataFrame:
+    """네이버 시가총액 API → 표준 스키마(Code/Name/Market/Close/Marcap/ChangeRate).
+
+    가격은 실행 시점의 마지막 체결가다. 15:30 이후에도 시간외·넥스트레이드 체결로
+    움직여서 KRX 공식 종가와 보통 0.5% 안팎 다르다(차트가 쓰는 네이버 일봉도 같은
+    기준이라 둘끼리는 맞는다). 등락률은 KRX 공식 전일 종가 대비다.
+
+    시총 순 정렬이라 받는 사이 순위가 바뀌면 페이지 경계의 종목이 두 번 나오고 다른
+    하나가 빠진다. 16~18시엔 시간외 체결 때문에 한 번에 다 받는 경우가 드물어서
+    (2026-12-04 실측: 코스닥 3번 중 2번 1~5종목 누락), 여러 번 받아 합친다.
+    pageSize는 100이 상한이라(200부터 HTTP 400) 페이지를 줄일 수도 없다.
+    ETF/ETN은 stockEndType으로 걸러낸다(ETF는 별도 경로로 받는다).
+    시총은 marketValueRaw가 이미 원 단위라 환산이 필요 없다.
+    """
+    uniq = {}
+    for _ in range(5):
+        rows, total = _naver_pages(market)
+        uniq.update({x["itemCode"]: x for x in rows})   # 앞서 빠진 종목을 채운다
+        if len(uniq) >= total:
+            break
+        print(f"[경고] 네이버 {market} 목록 {len(uniq)}/{total} — 받는 사이 순위가 바뀌어 한 번 더 받아 합친다",
+              file=sys.stderr)
     return pd.DataFrame([
         {
             "Code": x["itemCode"],
@@ -332,22 +354,41 @@ def naver_listing(market: str) -> pd.DataFrame:
             "Marcap": float(x.get("marketValueRaw") or 0),
             "ChangeRate": float(x.get("fluctuationsRatio") or 0),
         }
-        for x in rows if x.get("stockEndType") == "stock"
+        for x in uniq.values() if x.get("stockEndType") == "stock"
     ])
+
+
+def valid_listing(df: pd.DataFrame, src: str, market: str) -> pd.DataFrame:
+    """가격·시총이 빈 목록을 정상으로 받아들이지 않는다.
+
+    FDR 목록은 상류가 장 시작 전에만 돌고 만 날 가격이 전부 "-"인 채로 예외 없이
+    돌아온다(2026-12-03·04 갱신 실패). 그대로 두면 비교에서 죽거나, 시총이 전부
+    비어 600억 필터에서 전 종목이 빠진 빈 화면이 '성공'으로 게시된다.
+    """
+    df = df.copy()
+    for col in ("Close", "Marcap", "ChangeRate"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    priced = int(((df["Close"] > 0) & (df["Marcap"] > 0)).sum())
+    if len(df) < 500 or priced < len(df) * LISTING_MIN_PRICED:
+        raise ValueError(f"{src} {market} 목록 비정상: {len(df)}종목 중 가격·시총 있는 것 {priced}개")
+    return df
 
 
 def get_listings() -> pd.DataFrame:
     frames = []
     for market in ("KOSPI", "KOSDAQ"):
+        # 네이버가 주 경로, FDR은 예비다. FDR 목록은 제3자 저장소(fdr_krx_data_cache)가
+        # 마지막으로 돈 시각의 스냅샷인데, 그 저장소 cron이 GitHub에서 하루 3번꼴로만
+        # 돌아서 오전 값(11/24 등락률 최대 4%p 차이)이나 장 시작 전 빈 목록을 내놓는다.
         try:
-            df = fdr.StockListing(market)
-            df = df[["Code", "Name", "Market", "Close", "Marcap", "ChagesRatio"]].copy()
-            df = df.rename(columns={"ChagesRatio": "ChangeRate"})  # FDR 원본 오타
+            df = valid_listing(naver_listing(market), "네이버", market)
         except Exception as e:
-            # 상류 KRX 캐시가 끊긴 날. 여기서 죽으면 그날 갱신 자체가 없다.
-            print(f"[경고] FDR {market} 목록 실패({e!r}) → 네이버로 대체", file=sys.stderr)
-            df = naver_listing(market)
-            print(f"네이버 {market} 목록 {len(df)}종목")
+            print(f"[경고] 네이버 {market} 목록 실패({e!r}) → FDR로 대체", file=sys.stderr)
+            df = fdr.StockListing(market)
+            df = df[["Code", "Name", "Market", "Close", "Marcap", "ChagesRatio"]]
+            df = df.rename(columns={"ChagesRatio": "ChangeRate"})  # FDR 원본 오타
+            df = valid_listing(df, "FDR", market)  # 둘 다 비정상이면 여기서 멈춘다
+        print(f"{market} 목록 {len(df)}종목")
         frames.append(df)
 
     # ETF: 컬럼 체계가 달라 표준 스키마로 정규화 (Symbol→Code, Price→Close,
@@ -374,6 +415,8 @@ def get_listings() -> pd.DataFrame:
     merged = merged[merged["Close"] > 0]
     # 스팩(기업인수목적회사)은 합병 대상 탐색용 페이퍼컴퍼니라 추세 분석 대상이 아님
     merged = merged[~merged["Name"].str.contains("스팩", na=False)]
+    # 상장 공모펀드(X클래스)도 회사가 아니다. KRX 목록엔 없고 네이버 목록에만 'stock'으로 섞여 나온다.
+    merged = merged[~merged["Name"].str.contains("X클래스", na=False)]
     # 시가총액 하한(개별주만). 여기서 걸러야 차트·섹터 분모·테마·미달 목록까지 일괄 적용된다.
     small = (merged["Market"] != "ETF") & (merged["Marcap"].fillna(0) < MIN_MARCAP)
     print(f"시총 {MIN_MARCAP // 10**8}억 미만 개별주 {int(small.sum())}종목 제외")
